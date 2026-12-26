@@ -17,6 +17,7 @@ package awslambdalogsencodingextension // import "github.com/open-telemetry/open
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension"
@@ -40,6 +41,9 @@ func createExtension(_ context.Context, settings extension.Settings, cfg compone
 	c, ok := cfg.(*Config)
 	if !ok {
 		return nil, errConfigNotAWSLambdaLogsEncoding
+	}
+	if c.FallbackTextEncoder != (component.ID{}) && c.FallbackTextEncoder == settings.ID {
+		return nil, fmt.Errorf("fallback_text_encoder cannot be the extension itself: %q", settings.ID)
 	}
 	return newExtension(c, settings), nil
 }

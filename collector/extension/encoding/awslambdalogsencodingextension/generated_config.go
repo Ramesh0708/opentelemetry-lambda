@@ -8,6 +8,9 @@ import (
 
 // Config defines the configuration for AWS Lambda Logs Encoding Extension component.
 type Config struct {
+	// FallbackTextEncoder component ID of the encoding extension that decodes text logs that are not valid AWS text log strings. If empty, those logs keep the current plain-text handling.
+	FallbackTextEncoder component.ID `mapstructure:"fallback_text_encoder,omitempty"`
+
 	// TrackInvocationID use the request ID of the last platform.start event for events that do not carry one.
 	TrackInvocationID bool `mapstructure:"track_invocation_id"`
 

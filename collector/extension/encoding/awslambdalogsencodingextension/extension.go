@@ -25,6 +25,7 @@ import (
 	"github.com/open-telemetry/opentelemetry-collector-contrib/extension/encoding"
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/extension"
+	"go.opentelemetry.io/collector/extension/extensioncapabilities"
 	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	semconv "go.opentelemetry.io/otel/semconv/v1.40.0"
@@ -49,11 +50,15 @@ const (
 	platformLogsDroppedLogFmt           = "LOGS_DROPPED DroppedRecords: %.0f DroppedBytes: %.0f Reason: %s"
 )
 
-var _ encoding.LogsUnmarshalerExtension = (*encodingExtension)(nil)
+var (
+	_ encoding.LogsUnmarshalerExtension = (*encodingExtension)(nil)
+	_ extensioncapabilities.Dependent   = (*encodingExtension)(nil)
+)
 
 type encodingExtension struct {
 	cfg                     *Config
 	logger                  *zap.Logger
+	fallbackTextEncoder     plog.Unmarshaler
 	currentFaasInvocationID string
 	mu                      sync.Mutex
 }
@@ -65,7 +70,25 @@ func newExtension(cfg *Config, settings extension.Settings) *encodingExtension {
 	}
 }
 
-func (*encodingExtension) Start(context.Context, component.Host) error {
+func (e *encodingExtension) Dependencies() []component.ID {
+	if e.cfg.FallbackTextEncoder == (component.ID{}) {
+		return nil
+	}
+	return []component.ID{e.cfg.FallbackTextEncoder}
+}
+
+func (e *encodingExtension) Start(_ context.Context, host component.Host) error {
+	if e.cfg.FallbackTextEncoder == (component.ID{}) {
+		return nil
+	}
+	ext, ok := host.GetExtensions()[e.cfg.FallbackTextEncoder]
+	if !ok {
+		return fmt.Errorf("unknown encoding extension %q", e.cfg.FallbackTextEncoder)
+	}
+	e.fallbackTextEncoder, ok = ext.(plog.Unmarshaler)
+	if !ok {
+		return fmt.Errorf("extension %q is not a logs unmarshaler", e.cfg.FallbackTextEncoder)
+	}
 	return nil
 }
 
@@ -183,6 +206,16 @@ func (e *encodingExtension) createLogs(slice []event) (plog.Logs, error) {
 
 			// in plain text https://docs.aws.amazon.com/lambda/latest/dg/telemetry-schema-reference.html#telemetry-api-function
 			if line, ok := el.Record.(string); ok {
+				if e.shouldFallbackTextLog(line) {
+					if err := e.decodeFallbackTextLog(line, logRecord, scopeLog.LogRecords()); err != nil {
+						errs = multierr.Append(errs, err)
+						continue
+					}
+					if el.Type == platformRuntimeDone {
+						e.updateCurrentRequestID("")
+					}
+					continue
+				}
 				logRecord.Body().SetStr(line)
 			}
 		}
@@ -192,6 +225,85 @@ func (e *encodingExtension) createLogs(slice []event) (plog.Logs, error) {
 		}
 	}
 	return log, errs
+}
+
+func (e *encodingExtension) shouldFallbackTextLog(line string) bool {
+	return e.fallbackTextEncoder != nil && !isAWSTextLog(line)
+}
+
+// isAWSTextLog reports whether line matches the Lambda plain-text log format:
+// TIMESTAMP\tREQUEST_ID\tLEVEL\tMESSAGE
+func isAWSTextLog(line string) bool {
+	line = strings.TrimRight(line, "\r\n")
+	parts := strings.SplitN(line, "\t", 4)
+	if len(parts) != 4 {
+		return false
+	}
+	if _, err := time.Parse(time.RFC3339Nano, parts[0]); err != nil {
+		return false
+	}
+	switch strings.ToUpper(parts[2]) {
+	case "TRACE", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "CRITICAL":
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *encodingExtension) decodeFallbackTextLog(line string, logRecord plog.LogRecord, dest plog.LogRecordSlice) error {
+	if e.fallbackTextEncoder == nil {
+		return fmt.Errorf("fallback text encoder %q is not available", e.cfg.FallbackTextEncoder)
+	}
+
+	logs, err := e.fallbackTextEncoder.UnmarshalLogs([]byte(line))
+	if err != nil {
+		return fmt.Errorf("failed to decode text log: %w", err)
+	}
+
+	template := plog.NewLogRecord()
+	logRecord.CopyTo(template)
+
+	copied := 0
+	for _, resourceLogs := range logs.ResourceLogs().All() {
+		for _, scopeLogs := range resourceLogs.ScopeLogs().All() {
+			for _, decoded := range scopeLogs.LogRecords().All() {
+				target := dest.AppendEmpty()
+				template.CopyTo(target)
+				applyDecodedTextRecord(decoded, target)
+				copied++
+			}
+		}
+	}
+	if copied == 0 {
+		target := dest.AppendEmpty()
+		template.CopyTo(target)
+		target.Body().SetStr(line)
+	}
+	return nil
+}
+
+func applyDecodedTextRecord(decoded, target plog.LogRecord) {
+	decoded.Body().CopyTo(target.Body())
+	if decoded.SeverityNumber() != plog.SeverityNumberUnspecified {
+		target.SetSeverityNumber(decoded.SeverityNumber())
+		target.SetSeverityText(decoded.SeverityText())
+	}
+	decoded.Attributes().Range(func(k string, v pcommon.Value) bool {
+		if k == "type" || k == string(semconv.FaaSInvocationIDKey) {
+			return true
+		}
+		v.CopyTo(target.Attributes().PutEmpty(k))
+		return true
+	})
+	if !decoded.TraceID().IsEmpty() {
+		target.SetTraceID(decoded.TraceID())
+	}
+	if !decoded.SpanID().IsEmpty() {
+		target.SetSpanID(decoded.SpanID())
+	}
+	if decoded.Flags() != 0 {
+		target.SetFlags(decoded.Flags())
+	}
 }
 
 func createPlatformMessage(requestID, eventType string, record map[string]any) string {
